@@ -1,34 +1,19 @@
 /**
  * Structured logging. Writes single-line JSON to stdout/stderr.
- * Secrets and manuscript content must NEVER be logged (see redact()).
+ * Secrets, credentials and manuscript content must NEVER be logged — every value
+ * passes through the shared redaction layer in `@/lib/errors/redact`.
  */
+import { redactValue } from "@/lib/errors/redact";
+import { newReferenceId } from "@/lib/errors/ids";
 
 export type Level = "debug" | "info" | "warn" | "error";
 
 const LEVEL_ORDER: Record<Level, number> = { debug: 10, info: 20, warn: 30, error: 40 };
 const MIN_LEVEL: Level = (process.env.LOG_LEVEL as Level) ?? (process.env.NODE_ENV === "production" ? "info" : "debug");
 
-const SENSITIVE_KEYS = new Set([
-  "password", "passwordhash", "token", "tokenhash", "apikey", "api_key", "authorization",
-  "secret", "private_key", "privatekey", "cookie", "set-cookie", "session",
-  "authorization: ", "emailverificationtoken", "resettoken",
-]);
-
+/** Redact secrets and manuscript content from a value before logging it. */
 export function redact(value: unknown, depth = 0): unknown {
-  if (depth > 6) return "[truncated]";
-  if (value === null || value === undefined) return value;
-  if (typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map((v) => redact(v, depth + 1));
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    const normalized = k.toLowerCase();
-    if (SENSITIVE_KEYS.has(normalized) || normalized.includes("key") || normalized.includes("secret") || normalized.includes("token") || normalized.includes("hash")) {
-      out[k] = "[redacted]";
-    } else {
-      out[k] = redact(v, depth + 1);
-    }
-  }
-  return out;
+  return redactValue(value, depth);
 }
 
 function write(level: Level, msg: string, meta?: Record<string, unknown>) {
@@ -51,7 +36,9 @@ export const log = {
   error: (msg: string, meta?: Record<string, unknown>) => write("error", msg, meta),
 };
 
+/** Generate a request / reference ID (UUID v4). */
 export function requestId(): string {
-  const c = globalThis.crypto;
-  return c.randomUUID();
+  return newReferenceId();
 }
+
+export { logError } from "@/lib/errors/log";

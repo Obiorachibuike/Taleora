@@ -1,4 +1,21 @@
 import crypto from "node:crypto";
+import { appError, isAppError, toAppError, type AppError } from "@/lib/errors";
+
+/** Failures that make every remaining chunk fail identically: stop immediately. */
+const FATAL_CHUNK_CODES = new Set([
+  "AI_KEY_MISSING",
+  "AI_KEY_INVALID",
+  "AI_INSUFFICIENT_CREDITS",
+  "AI_MODEL_UNAVAILABLE",
+  "AI_NOT_CONFIGURED",
+  "AI_PROVIDER_DISABLED",
+  "AI_MODEL_DISABLED",
+  "AI_TASK_UNSUPPORTED",
+  "AI_CONTENT_FILTERED",
+  "AI_PROMPT_REJECTED",
+  "ENCRYPTION_KEY_MISSING",
+  "ENCRYPTION_KEY_INVALID",
+]);
 
 export interface Chunk {
   index: number;
@@ -285,6 +302,10 @@ export async function runHumanizationPipeline(
   let rewritten = "";
   const chunkStatuses: PipelineResult["chunks"] = [];
   const total = chunks.length;
+  /** First classified failure, kept so the job can report the real cause if nothing succeeded. */
+  let firstFailure: AppError | null = null;
+  let completedChunks = 0;
+
   for (let i = 0; i < chunks.length; i++) {
     const chunk = chunks[i];
     onProgress({ stage: "rewriting", progress: 20 + Math.round(((i + 0.5) / total) * 55), detail: `Rewriting chunk ${i + 1}/${total}` });
@@ -292,11 +313,16 @@ export async function runHumanizationPipeline(
     try {
       const out = await rewrite(chunk.text, i);
       const rewrittenChunk = out.text?.trim();
-      if (!rewrittenChunk) throw new Error("Empty rewrite");
+      if (!rewrittenChunk) {
+        throw appError("AI_EMPTY_RESPONSE", {
+          message: `The AI model returned an empty rewrite for part ${i + 1} of ${total}, so that part was left unchanged.`,
+          meta: { chunkIndex: i, chunkCount: total },
+        });
+      }
       // Stage 5: preservation checks per chunk
       const preservation = preservationCheck(chunk.text, rewrittenChunk);
       if (preservation.lostTokens.length > 0) {
-        warnings.push(`Chunk ${i + 1}: ${preservation.lostTokens.length} important token(s) missing in rewrite (${preservation.lostTokens.slice(0, 5).join(", ")}). Kept original for safety.`);
+        warnings.push(`Part ${i + 1}: ${preservation.lostTokens.length} important term(s) were missing from the rewrite (${preservation.lostTokens.slice(0, 5).join(", ")}). The original text was kept for that part.`);
         // Safety: keep original text if many tokens are lost (meaning shift)
         if (preservation.lostTokens.length >= Math.max(2, preservation.totalCount * 0.4)) {
           rewritten += (rewritten ? "\n\n" : "") + chunk.text;
@@ -306,14 +332,33 @@ export async function runHumanizationPipeline(
         }
       }
       rewritten += (rewritten ? "\n\n" : "") + rewrittenChunk;
+      completedChunks++;
       onChunkStatus(i, "completed");
       chunkStatuses.push({ index: i, stableKey: chunk.stableKey, status: "completed", charCount: rewrittenChunk.length });
-    } catch (err: any) {
-      warnings.push(`Chunk ${i + 1}: rewrite failed (${String(err).slice(0, 200)}). Kept original.`);
+    } catch (err) {
+      // A cancellation or a provider-wide failure affects every remaining chunk: stop now
+      // and report the real cause instead of failing each chunk with the same error.
+      const appErr = isAppError(err) ? err : toAppError(err, { operation: `rewriting part ${i + 1} of ${total}` });
+      if (appErr.code === "JOB_CANCELLED") throw appErr;
+      firstFailure ??= appErr;
+      // Only the client-safe message and reference ID are exposed; the raw error stays in the server log.
+      warnings.push(`Part ${i + 1} could not be rewritten: ${appErr.message} The original text was kept for that part. (Reference ID: ${appErr.referenceId})`);
       rewritten += (rewritten ? "\n\n" : "") + chunk.text;
       onChunkStatus(i, "failed");
       chunkStatuses.push({ index: i, stableKey: chunk.stableKey, status: "failed", charCount: chunk.charCount });
+      if (FATAL_CHUNK_CODES.has(appErr.code)) {
+        // Configuration / billing / policy failures cannot be fixed by trying the next chunk.
+        throw appErr;
+      }
     }
+  }
+
+  // Nothing could be rewritten: surface the actual cause rather than returning the original
+  // text as if the humanization had succeeded.
+  if (completedChunks === 0 && firstFailure) {
+    throw firstFailure.reclassify(firstFailure.code, {
+      message: `None of the ${total} part(s) could be rewritten. ${firstFailure.message}`,
+    });
   }
 
   // Stage 6: quality evaluation (heuristic, clearly labeled)

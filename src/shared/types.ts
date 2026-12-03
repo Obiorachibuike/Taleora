@@ -97,14 +97,39 @@ export const DEFAULT_TEXT_TASKS: AITask[] = [
 export const IMAGE_TASKS: AITask[] = ["IMAGE_GENERATION"];
 
 // ─── API response envelope ──────────────────────────────────────────────────
+/** Field-level validation problem returned with a VALIDATION_FAILED error. */
+export interface ApiFieldIssue {
+  field: string;
+  message: string;
+  code?: string;
+}
+
+/** The error object returned to clients. Never contains secrets or stack traces. */
+export interface ApiErrorBody {
+  /** Unique error code from the catalog (see src/lib/errors/catalog.ts). */
+  code: string;
+  message: string;
+  category: string;
+  status: number;
+  /** Connects the user-facing error to its server-side diagnostic record. */
+  referenceId: string;
+  requestId?: string;
+  timestamp: string;
+  action?: string;
+  retryable?: boolean;
+  details?: { fields?: ApiFieldIssue[]; [key: string]: unknown };
+}
+
 export interface ApiSuccess<T> {
   ok: true;
+  success: true;
   data: T;
   requestId: string;
 }
 export interface ApiFailure {
   ok: false;
-  error: { code: string; message: string; details?: unknown };
+  success: false;
+  error: ApiErrorBody;
   requestId: string;
 }
 export type ApiResponse<T> = ApiSuccess<T> | ApiFailure;
@@ -172,7 +197,13 @@ export interface StreamChunk {
   text?: string;
   tokensIn?: number;
   tokensOut?: number;
+  /** Human-readable error message (only for type === "error"). */
   error?: string;
+  /** Catalog error code (only for type === "error"). */
+  code?: string;
+  /** Reference ID tying the stream error to the server-side diagnostic record. */
+  referenceId?: string;
+  retryable?: boolean;
 }
 
 export interface ImageGenerationRequest {
@@ -195,6 +226,8 @@ export interface ProviderHealth {
   healthy: boolean;
   latencyMs?: number;
   error?: string;
+  /** Catalog error code when the provider is not healthy. */
+  code?: string;
   status?: ProviderHealthStatus;
 }
 

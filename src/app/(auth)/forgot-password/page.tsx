@@ -2,11 +2,12 @@
 import { useState } from "react";
 import Link from "next/link";
 import { api } from "@/lib/api/client";
+import { ErrorAlert } from "@/components/ui";
 
 export default function ForgotPasswordPage() {
   const [email, setEmail] = useState("");
   const [done, setDone] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<unknown>(null);
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -14,7 +15,7 @@ export default function ForgotPasswordPage() {
     try {
       await api("/api/v1/auth/forgot-password", { method: "POST", body: JSON.stringify({ email }) });
       setDone(true);
-    } catch (err: any) { setError(err?.message ?? "Failed to send reset email"); }
+    } catch (err) { setError(err); }
   }
 
   return (
@@ -26,7 +27,7 @@ export default function ForgotPasswordPage() {
         ) : (
           <form onSubmit={onSubmit} className="mt-6 rounded-xl border border-line bg-surface p-6 space-y-4">
             <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} className="w-full rounded-lg bg-canvas border border-line px-4 py-3 text-ink focus:outline-none focus:border-accent" placeholder="Your email" />
-            {error && <p className="text-sm text-red-400">{error}</p>}
+            <ErrorAlert error={error} onDismiss={() => setError(null)} />
             <button type="submit" className="w-full rounded-lg bg-accent py-3 font-bold text-canvas hover:bg-accent-dim">Send reset link</button>
           </form>
         )}

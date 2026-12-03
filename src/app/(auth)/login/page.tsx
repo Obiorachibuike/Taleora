@@ -3,12 +3,13 @@ import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { api } from "@/lib/api/client";
+import { ErrorAlert } from "@/components/ui";
 
 export default function LoginPage() {
   const router = useRouter();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
 
   // If already logged in, redirect to dashboard
@@ -26,8 +27,8 @@ export default function LoginPage() {
       const res = await api<{ user: any }>("/api/v1/auth/login", { method: "POST", body: JSON.stringify({ email, password }) });
       // session cookie set by server; refresh server state
       router.replace("/dashboard");
-    } catch (err: any) {
-      setError(err?.message ?? "Login failed. Check your credentials.");
+    } catch (err) {
+      setError(err);
     } finally {
       setLoading(false);
     }
@@ -50,7 +51,7 @@ export default function LoginPage() {
             <label className="block text-xs uppercase tracking-wide text-muted mb-1">Password</label>
             <input type="password" required value={password} onChange={(e) => setPassword(e.target.value)} className="w-full rounded-lg bg-canvas border border-line px-4 py-3 text-ink focus:outline-none focus:border-accent" placeholder="••••••••" />
           </div>
-          {error && <p className="text-sm text-red-400">{error}</p>}
+          <ErrorAlert error={error} onDismiss={() => setError(null)} />
           <button type="submit" disabled={loading} className="w-full rounded-lg bg-accent py-3 font-bold text-canvas hover:bg-accent-dim disabled:opacity-50">
             {loading ? "Signing in…" : "Sign in"}
           </button>

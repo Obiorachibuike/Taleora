@@ -1,4 +1,14 @@
+/**
+ * Transactional email (Resend).
+ *
+ * `sendEmail` never throws: it returns a classified result so callers can tell the
+ * user exactly why a verification or password-reset email was not delivered (missing
+ * RESEND_API_KEY, rejected credentials, provider outage, invalid sender address)
+ * without failing the surrounding operation.
+ */
 import crypto from "node:crypto";
+import { AppError, appError } from "@/lib/errors";
+import { log } from "@/lib/logging";
 
 export interface ResendEmail {
   to: string;
@@ -7,33 +17,116 @@ export interface ResendEmail {
   html?: string;
 }
 
-/** Send an email through Resend when configured; otherwise log it (never throws). */
-export async function sendEmail(email: ResendEmail): Promise<{ delivered: boolean; provider: string }> {
-  const apiKey = process.env.RESEND_API_KEY;
-  const from = process.env.RESEND_FROM_EMAIL ?? "Taleora <noreply@taleora.app>";
+export interface EmailSendResult {
+  delivered: boolean;
+  provider: "resend" | "local-log";
+  /** Set when the message was not delivered. */
+  error?: AppError;
+}
+
+const RESEND_ENDPOINT = "https://api.resend.com/emails";
+const TIMEOUT_MS = 15_000;
+
+function classifyResendFailure(status: number, body: string): AppError {
+  const text = body.slice(0, 500);
+  if (status === 401 || status === 403) {
+    return appError("EMAIL_DELIVERY_FAILED", {
+      message: "The email provider rejected the configured RESEND_API_KEY, so the email was not sent.",
+      action: "Replace RESEND_API_KEY with a valid key in your deployment environment and restart the application.",
+      meta: { provider: "resend", providerStatus: status, providerBody: text },
+    });
+  }
+  if (status === 422 && /from|domain|sender/i.test(text)) {
+    return appError("EMAIL_DELIVERY_FAILED", {
+      message: "The email provider rejected the sender address in RESEND_FROM_EMAIL, so the email was not sent.",
+      action: "Set RESEND_FROM_EMAIL to an address on a domain that is verified in the email provider.",
+      meta: { provider: "resend", providerStatus: status, providerBody: text, envInvalid: ["RESEND_FROM_EMAIL"] },
+    });
+  }
+  if (status === 429) {
+    return appError("EMAIL_DELIVERY_FAILED", {
+      message: "The email provider is rate-limiting outgoing email, so this message was not sent.",
+      action: "Wait a minute and try again.",
+      retryable: true,
+      meta: { provider: "resend", providerStatus: status, providerBody: text },
+    });
+  }
+  return appError("EMAIL_DELIVERY_FAILED", {
+    message: `The email provider returned an error (HTTP ${status}), so the email was not sent.`,
+    action: "Try again in a moment. If the problem persists, check the email provider's status and configuration.",
+    retryable: status >= 500,
+    meta: { provider: "resend", providerStatus: status, providerBody: text },
+  });
+}
+
+/** Send an email through Resend when configured; otherwise log it locally (dev only). */
+export async function sendEmail(email: ResendEmail): Promise<EmailSendResult> {
+  const apiKey = process.env.RESEND_API_KEY?.trim();
+  const from = process.env.RESEND_FROM_EMAIL?.trim() || "Taleora <noreply@taleora.app>";
+
   if (!apiKey) {
-    // Dev mode: never block the flow; log to stdout so local devs can see it
-    console.log("[email:local]", JSON.stringify({ to: email.to, subject: email.subject, text: email.text }));
+    if (process.env.NODE_ENV === "production") {
+      return {
+        delivered: false,
+        provider: "local-log",
+        error: appError("EMAIL_NOT_CONFIGURED", { meta: { envMissing: ["RESEND_API_KEY"] } }),
+      };
+    }
+    // Development / test: never block the flow. The message body (which contains a
+    // one-time token) is NOT written to the log. A developer who wants the link printed
+    // must opt in with LOG_DEV_EMAIL_LINKS=true; production returns above and never
+    // reaches this branch.
+    log.info("email not delivered (RESEND_API_KEY is not configured — local log only)", {
+      to: email.to,
+      subject: email.subject,
+      bodyLength: email.text.length,
+    });
+    if (process.env.LOG_DEV_EMAIL_LINKS === "true") {
+      const links = [...email.text.matchAll(/https?:\/\/\S+/g)].map((m) => m[0]);
+      process.stdout.write(JSON.stringify({
+        level: "info",
+        msg: "development email links (LOG_DEV_EMAIL_LINKS=true — contains one-time tokens)",
+        time: new Date().toISOString(),
+        meta: { subject: email.subject, links },
+      }) + "\n");
+    }
     return { delivered: false, provider: "local-log" };
   }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
-    const res = await fetch("https://api.resend.com/emails", {
+    const res = await fetch(RESEND_ENDPOINT, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${apiKey}`,
+        Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({ from, to: email.to, subject: email.subject, text: email.text, html: email.html ?? email.text }),
+      signal: controller.signal,
     });
     if (!res.ok) {
       const body = await res.text().catch(() => "");
-      console.error("[email] Resend failed", res.status, body.slice(0, 300));
-      return { delivered: false, provider: "resend" };
+      const error = classifyResendFailure(res.status, body);
+      log.error("email delivery failed", { code: error.code, referenceId: error.referenceId, providerStatus: res.status, to: email.to, subject: email.subject });
+      return { delivered: false, provider: "resend", error };
     }
     return { delivered: true, provider: "resend" };
   } catch (err) {
-    console.error("[email] Resend error", err instanceof Error ? err.message : err);
-    return { delivered: false, provider: "resend" };
+    const aborted = err instanceof Error && err.name === "AbortError";
+    const error = appError("EMAIL_DELIVERY_FAILED", {
+      message: aborted
+        ? "The email provider did not respond within 15 seconds, so the email was not sent."
+        : "The email provider could not be reached, so the email was not sent.",
+      action: "Try again in a moment. If the problem persists, check network access to the email provider.",
+      retryable: true,
+      meta: { provider: "resend", internalMessage: err instanceof Error ? err.message : String(err) },
+      cause: err,
+    });
+    log.error("email delivery failed", { code: error.code, referenceId: error.referenceId, to: email.to, subject: email.subject, internalMessage: error.meta.internalMessage });
+    return { delivered: false, provider: "resend", error };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -65,4 +158,9 @@ export function passwordResetEmailTemplate(name: string, url: string) {
 
 function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] as string));
+}
+
+/** Constant-time comparison helper for webhook-style signatures. */
+export function hmacHex(secret: string, payload: string, algorithm: "sha256" | "sha512" = "sha256"): string {
+  return crypto.createHmac(algorithm, secret).update(payload).digest("hex");
 }

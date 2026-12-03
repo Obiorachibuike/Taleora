@@ -1,4 +1,4 @@
-import { withAuth, apiOk, parseBody, requireOwnership, HttpError } from "@/lib/api/handler";
+import { withAuth, apiOk, parseBody, requireOwnership, appError } from "@/lib/api/handler";
 import { publishSchema } from "@/lib/validation/schemas";
 import { getDb } from "@/lib/db";
 import { stories, projects, publicStories } from "@/lib/db/schema";
@@ -22,7 +22,7 @@ export const GET = withAuth(async (req, ctx) => {
   const db = await getDb();
   const storyRows = await db.select().from(stories).where(eq(stories.id, ctx.params.storyId)).limit(1);
   const story = storyRows[0];
-  if (!story) throw new HttpError(404, "not_found", "Story not found");
+  if (!story) throw appError("STORY_NOT_FOUND");
   requireOwnership(ctx.user!, story.userId);
   const pubRows = await db.select().from(publicStories).where(eq(publicStories.storyId, story.id)).limit(1);
   return apiOk({ story, publicStory: pubRows[0] ?? null }, ctx.requestId);
@@ -31,7 +31,7 @@ export const GET = withAuth(async (req, ctx) => {
 export const POST = withAuth(async (req, ctx) => {
   const storyRows = await (await getDb()).select().from(stories).where(eq(stories.id, ctx.params.storyId)).limit(1);
   const story = storyRows[0];
-  if (!story) throw new HttpError(404, "not_found", "Story not found");
+  if (!story) throw appError("STORY_NOT_FOUND");
   requireOwnership(ctx.user!, story.userId);
   const body = await parseBody(req, publishSchema);
   const db = await getDb();
@@ -64,10 +64,10 @@ export const PATCH = withAuth(async (req, ctx) => {
   const body = await parseBody(req, publishSchema);
   const db = await getDb();
   const story = await getStory(db, ctx.params.storyId);
-  if (!story) throw new HttpError(404, "not_found", "Story not found");
+  if (!story) throw appError("STORY_NOT_FOUND");
   requireOwnership(ctx.user!, story.userId);
   const pubRows = await db.select().from(publicStories).where(eq(publicStories.storyId, story.id)).limit(1);
-  if (!pubRows[0]) throw new HttpError(404, "not_found", "Not currently published");
+  if (!pubRows[0]) throw appError("PUBLICATION_NOT_FOUND");
   const [updated] = await db.update(publicStories).set({
     visibility: body.visibility,
     title: body.title ?? pubRows[0].title,
@@ -80,7 +80,7 @@ export const PATCH = withAuth(async (req, ctx) => {
 export const DELETE = withAuth(async (req, ctx) => {
   const db = await getDb();
   const story = await getStory(db, ctx.params.storyId);
-  if (!story) throw new HttpError(404, "not_found", "Story not found");
+  if (!story) throw appError("STORY_NOT_FOUND");
   requireOwnership(ctx.user!, story.userId);
   await db.delete(publicStories).where(eq(publicStories.storyId, story.id));
   return apiOk({ unpublished: true }, ctx.requestId);

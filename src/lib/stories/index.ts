@@ -9,6 +9,7 @@ import { and, eq, isNull, desc, sql } from "drizzle-orm";
 import { executeText, executeStructured, recordUsage, getConfigVersion } from "@/lib/ai/router";
 import { retrieveContext, heuristicExtract, persistExtraction, saveChapterSummary, checkContinuity } from "@/lib/memory";
 import { log } from "@/lib/logging";
+import { appError } from "@/lib/errors";
 
 export const outlineSchema = z.object({
   title: z.string(),
@@ -45,7 +46,7 @@ export async function buildProjectContext(projectId: string) {
 
 export async function generateOutline(projectId: string): Promise<{ outline: OutlineData; configVersion: number }> {
   const { project } = await buildProjectContext(projectId);
-  if (!project) throw new Error("Project not found");
+  if (!project) throw appError("PROJECT_NOT_FOUND", { meta: { projectId } });
 
   const targetChapters = project.targetChapters ?? 8;
   const prompt = [
@@ -76,9 +77,19 @@ export async function generateOutline(projectId: string): Promise<{ outline: Out
     schemaDescription: "Outline JSON described above",
   });
 
-  const parsed = outlineSchema.parse(data);
+  // The model returned JSON that does not match the outline shape: that is a malformed
+  // model response, not a user input error.
+  const parsed = outlineSchema.safeParse(data);
+  if (!parsed.success) {
+    throw appError("AI_MALFORMED_RESPONSE", {
+      message: "The AI model returned an outline that does not match the required structure, so it could not be saved.",
+      action: "Try again. If this keeps happening, assign a model that supports structured (JSON) output to the OUTLINE_GENERATION task.",
+      meta: { aiTask: "OUTLINE_GENERATION", zodIssues: parsed.error.issues.slice(0, 8).map((i) => ({ path: i.path.join("."), message: i.message })) },
+      cause: parsed.error,
+    });
+  }
   const configVersion = await getConfigVersion();
-  return { outline: parsed, configVersion };
+  return { outline: parsed.data, configVersion };
 }
 
 export async function saveOutline(projectId: string, outline: OutlineData, configVersion: number) {
@@ -123,7 +134,7 @@ export async function saveOutline(projectId: string, outline: OutlineData, confi
 
 export async function generateChapter(projectId: string, chapterIndex: number): Promise<{ chapter: any; memoryCounts: { factsCount: number; eventsCount: number; timelinesCount: number } }> {
   const { project, outline, characters: charRows } = await buildProjectContext(projectId);
-  if (!project) throw new Error("Project not found");
+  if (!project) throw appError("PROJECT_NOT_FOUND", { meta: { projectId } });
   const db = await getDb();
   const context = await retrieveContext(projectId, { maxChars: 6000 });
   const meta = (outline?.chaptersMeta ?? []).find((c: any) => c.index === chapterIndex);
@@ -155,7 +166,14 @@ export async function generateChapter(projectId: string, chapterIndex: number): 
   });
   const content = result.text.trim();
   if (!content || content.length < 200) {
-    throw new Error("Model returned too little content — aborting chapter generation (not saving empty text)");
+    throw appError("AI_EMPTY_RESPONSE", {
+      message: content
+        ? `The AI model returned only ${content.length} characters for this chapter, which is too short to save as a chapter (at least 200 are required). Nothing was saved.`
+        : "The AI model returned an empty chapter, so nothing was saved.",
+      action: "Try generating the chapter again. If this keeps happening, check the model assigned to CHAPTER_GENERATION.",
+      retryable: true,
+      meta: { aiTask: "CHAPTER_GENERATION", projectId, chapterIndex, returnedCharacters: content.length, aiModel: model, aiProvider: providerName },
+    });
   }
 
   const storyRow = (await db.select().from(stories).where(eq(stories.projectId, projectId)).limit(1))[0];
@@ -196,7 +214,7 @@ export async function generateChapter(projectId: string, chapterIndex: number): 
 
 export async function generateCharacterProfile(projectId: string, nameHint?: string, hints?: string): Promise<any> {
   const { project, characters: charRows } = await buildProjectContext(projectId);
-  if (!project) throw new Error("Project not found");
+  if (!project) throw appError("PROJECT_NOT_FOUND", { meta: { projectId } });
   const prompt = [
     `Generate a character profile as JSON for the story "${project.title}".`,
     `Premise: ${project.premise ?? "(unknown)"}`,
@@ -246,7 +264,7 @@ export async function continueChapter(chapterId: string, providerName: string): 
   const db = await getDb();
   const rows = await db.select().from(chapters).where(eq(chapters.id, chapterId)).limit(1);
   const chapter = rows[0];
-  if (!chapter) throw new Error("Chapter not found");
+  if (!chapter) throw appError("CHAPTER_NOT_FOUND", { meta: { chapterId } });
   const projectRow = (await db.select().from(projects).where(eq(projects.id, chapter.projectId)).limit(1))[0];
   const context = await retrieveContext(chapter.projectId, { maxChars: 6000 });
 
@@ -269,7 +287,14 @@ export async function continueChapter(chapterId: string, providerName: string): 
     temperature: 0.8,
   });
   const addedText = result.text.trim();
-  if (!addedText) throw new Error("Model returned no continuation");
+  if (!addedText) {
+    throw appError("AI_EMPTY_RESPONSE", {
+      message: "The AI model returned no continuation for this chapter, so the chapter was left unchanged.",
+      action: "Try again. If this keeps happening, check the model assigned to CONTINUE_WRITING.",
+      retryable: true,
+      meta: { aiTask: "CONTINUE_WRITING", chapterId },
+    });
+  }
   const newContent = `${chapter.content}\n\n${addedText}`;
   const [updated] = await db.update(chapters).set({
     content: newContent,

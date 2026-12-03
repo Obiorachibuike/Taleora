@@ -1,4 +1,4 @@
-import { withAuth, apiOk, parseBody, requireOwnership, HttpError } from "@/lib/api/handler";
+import { withAuth, apiOk, parseBody, requireOwnership, appError } from "@/lib/api/handler";
 import { humanizeReRunSchema } from "@/lib/validation/schemas";
 import { getDb } from "@/lib/db";
 import { humanizationJobs } from "@/lib/db/schema";
@@ -13,7 +13,7 @@ export const POST = withAuth(async (req, ctx) => {
   const db = await getDb();
   const rows = await db.select().from(humanizationJobs).where(eq(humanizationJobs.id, ctx.params.id)).limit(1);
   const job = rows[0];
-  if (!job) throw new HttpError(404, "not_found", "Humanization job not found");
+  if (!job) throw appError("HUMANIZATION_JOB_NOT_FOUND");
   requireOwnership(ctx.user!, job.userId);
   const mode = body.mode ?? job.mode;
   const intensity = body.intensity ?? job.intensity;

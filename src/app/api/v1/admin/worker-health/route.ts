@@ -13,4 +13,4 @@ export const GET = withAuth(async (req, ctx) => {
   const recent = await db.select().from(generationJobs).orderBy(desc(generationJobs.createdAt)).limit(10);
   const failed = await db.select().from(generationJobs).where(eq(generationJobs.status, "FAILED")).orderBy(desc(generationJobs.createdAt)).limit(10);
   return apiOk({ queue, recent, failed }, ctx.requestId);
-});
+}, { operation: "reading worker health" });

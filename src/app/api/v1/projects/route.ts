@@ -1,10 +1,9 @@
-import { NextResponse } from "next/server";
-import { withAuth, apiOk, parseBody, requireOwnership } from "@/lib/api/handler";
+import { withAuth, apiOk, parseBody } from "@/lib/api/handler";
 import { projectCreateSchema } from "@/lib/validation/schemas";
 import { getDb } from "@/lib/db";
-import { projects, stories, chapters, type Project } from "@/lib/db/schema";
+import { projects, stories } from "@/lib/db/schema";
 import { and, desc, eq, isNull } from "drizzle-orm";
-import { getUserEntitlements, assertCanCreateProject } from "@/lib/entitlements";
+import { assertCanCreateProject } from "@/lib/entitlements";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -16,7 +15,7 @@ export const GET = withAuth(async (req, ctx) => {
   const storyByProject = new Map((storyCounts as any[]).map((s) => [s.projectId, s]));
   const data = rows.map((p: any) => ({ ...p, story: storyByProject.get(p.id) ?? null }));
   return apiOk({ projects: data }, ctx.requestId);
-});
+}, { operation: "listing projects" });
 
 export const POST = withAuth(async (req, ctx) => {
   const body = await parseBody(req, projectCreateSchema);
@@ -57,8 +56,8 @@ export const POST = withAuth(async (req, ctx) => {
   }).returning();
 
   return apiOk({ project, story }, ctx.requestId);
-});
+}, { operation: "creating a project" });
 
-function storyTitleFrom(body: any) {
+function storyTitleFrom(body: { title: string }) {
   return body.title;
 }

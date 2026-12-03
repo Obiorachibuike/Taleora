@@ -5,12 +5,14 @@ import { useEditor, EditorContent } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import Placeholder from "@tiptap/extension-placeholder";
 import { api } from "@/lib/api/client";
-import { Button, Card, Badge, Input } from "@/components/ui";
+import { Button, ErrorAlert, useToast } from "@/components/ui";
+import { isApiError } from "@/lib/api/client";
 import { Bold, Italic, List, ListOrdered, Heading1, Heading2, Quote, Minus, Undo, Redo, Sparkles, Loader2, Save } from "lucide-react";
 
 export default function WritingStudioClient() {
   const router = useRouter();
   const params = useSearchParams();
+  const toast = useToast();
   const projectId = params.get("project");
 
   const [projects, setProjects] = useState<any[]>([]);
@@ -20,9 +22,10 @@ export default function WritingStudioClient() {
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<unknown>(null);
   const [aiPrompt, setAiPrompt] = useState("");
   const [aiBusy, setAiBusy] = useState(false);
-  const [aiMsg, setAiMsg] = useState<string | null>(null);
+  const [aiError, setAiError] = useState<unknown>(null);
   const editorRef = useRef<any>(null);
 
   const editor = useEditor({
@@ -39,7 +42,7 @@ export default function WritingStudioClient() {
       setProjects(list);
       if (!selectedProject && list.length > 0 && projectId) setSelectedProject(projectId);
       if (!selectedProject && list.length > 0 && !projectId) setSelectedProject(list[0].id);
-    }).catch(() => {});
+    }).catch((err) => toast.error(err, "Your projects could not be loaded"));
   }, []); // eslint-disable-line
 
   useEffect(() => {
@@ -48,7 +51,7 @@ export default function WritingStudioClient() {
       const list = (r as any).data?.chapters ?? [];
       setChapters(list);
       if (list.length > 0) loadChapter(list[0]);
-    }).catch(() => {});
+    }).catch((err) => toast.error(err, "The chapters could not be loaded"));
   }, [selectedProject]); // eslint-disable-line
 
   function loadChapter(ch: any) {
@@ -63,6 +66,7 @@ export default function WritingStudioClient() {
     if (!editor || !activeChapter) return;
     setSaving(true);
     setSaveMsg(null);
+    setSaveError(null);
     try {
       const res = await api(`/api/v1/projects/${selectedProject}/chapters/${activeChapter.id}`, {
         method: "PATCH",
@@ -73,31 +77,37 @@ export default function WritingStudioClient() {
       const fresh = await api<{ chapter: any }>(`/api/v1/projects/${selectedProject}/chapters/${activeChapter.id}`);
       setChapters((prev) => prev.map((c) => (c.id === activeChapter.id ? (fresh as any).data?.chapter ?? c : c)));
       setActiveChapter((fresh as any).data?.chapter ?? activeChapter);
-    } catch (err: any) {
-      setSaveMsg(err?.message ?? "Save failed");
+    } catch (err) {
+      // The unsaved text stays in the editor so nothing is lost; the reason is shown
+      // with the next step (reload for a version conflict, retry for a network error).
+      setSaveMsg(null);
+      setSaveError(err);
+      if (isApiError(err) && err.code === "VERSION_CONFLICT") {
+        toast.error(err, "This chapter changed in another tab");
+      }
     } finally { setSaving(false); }
   }
 
   async function runAiInline(command: string) {
     if (!editor || !aiPrompt.trim()) return;
     setAiBusy(true);
-    setAiMsg(null);
+    setAiError(null);
     try {
       // For now, AI writing helpers enqueue a job; we approximate inline via the AI humanize/rewrite endpoints.
       const text = editor.getText();
       if (command === "continue" && activeChapter) {
         await api("/api/v1/generation/continue", { method: "POST", body: JSON.stringify({ chapterId: activeChapter.id }) });
-        setAiMsg("Continue queued — watch the job status.");
+        toast.success("Continue queued — watch the job status.");
       } else if (command === "rewrite") {
         // Use humanization pipeline inline for short text
-        const res = await api<{ job: any }>("/api/v1/humanization", { method: "POST", body: JSON.stringify({ text: text.slice(0, 4000), mode: "natural", intensity: "light" }) });
-        setAiMsg("Rewrite job queued — check Humanizer tab.");
+        await api<{ job: any }>("/api/v1/humanization", { method: "POST", body: JSON.stringify({ text: text.slice(0, 4000), mode: "natural", intensity: "light" }) });
+        toast.success("Rewrite job queued — check the Humanizer tab.");
       } else if (command === "polish") {
         await api("/api/v1/generation/chapter", { method: "POST", body: JSON.stringify({ projectId: selectedProject, chapterIndex: activeChapter?.index ?? 0 }) });
-        setAiMsg("Chapter regenerate queued — refresh in a moment.");
+        toast.success("Chapter regeneration queued — refresh in a moment.");
       }
-    } catch (err: any) {
-      setAiMsg(err?.message ?? "AI action failed");
+    } catch (err) {
+      setAiError(err);
     } finally { setAiBusy(false); }
   }
 
@@ -149,6 +159,11 @@ export default function WritingStudioClient() {
               <Button size="sm" variant="accent" onClick={save} disabled={saving || !activeChapter}><Save className="h-4 w-4" />{saving ? "Saving…" : "Save"}</Button>
             </div>
           </div>
+          {saveError ? (
+            <div className="px-4 pt-3">
+              <ErrorAlert error={saveError} onRetry={save} onDismiss={() => setSaveError(null)} />
+            </div>
+          ) : null}
           <div className="flex-1 overflow-y-auto">
             <EditorContent editor={editor} />
           </div>
@@ -165,7 +180,7 @@ export default function WritingStudioClient() {
             <button onClick={() => runAiInline("polish")} disabled={aiBusy} className="w-full rounded-lg border border-line py-2 text-sm text-ink hover:bg-elevated disabled:opacity-50 flex items-center justify-center gap-2"><Sparkles className="h-4 w-4 text-accent" /> Regenerate chapter</button>
           </div>
           {aiBusy && <p className="mt-3 text-xs text-muted flex items-center gap-2"><Loader2 className="h-3 w-3 animate-spin" /> Processing…</p>}
-          {aiMsg && <p className="mt-3 text-xs text-accent">{aiMsg}</p>}
+          {aiError ? <ErrorAlert error={aiError} onDismiss={() => setAiError(null)} className="mt-3" /> : null}
           <div className="mt-6">
             <h3 className="text-xs uppercase tracking-wide text-muted">Stats</h3>
             <div className="mt-2 space-y-1 text-xs text-muted">

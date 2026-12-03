@@ -3,6 +3,7 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { api } from "@/lib/api/client";
+import { ErrorAlert } from "@/components/ui";
 
 const GENRES = ["Fantasy", "Sci-Fi", "Mystery", "Romance", "Thriller", "Horror", "Historical", "Literary", "Adventure", "Magical Realism", "Western", "Dystopian", "Other"];
 
@@ -20,7 +21,7 @@ export default function NewStoryPage() {
     language: "en",
     themes: "",
   });
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
 
   async function onSubmit(e: React.FormEvent) {
@@ -44,8 +45,8 @@ export default function NewStoryPage() {
         }),
       });
       router.replace(`/stories/${res.data.project.id}`);
-    } catch (err: any) {
-      setError(err?.message ?? "Failed to create project");
+    } catch (err) {
+      setError(err);
       setLoading(false);
     }
   }
@@ -92,7 +93,7 @@ export default function NewStoryPage() {
             <input value={form.language} onChange={(e) => setForm({ ...form, language: e.target.value })} className={inputCls} placeholder="en" />
           </Field>
         </div>
-        {error && <p className="text-sm text-red-400">{error}</p>}
+        <ErrorAlert error={error} onDismiss={() => setError(null)} />
         <button disabled={loading} type="submit" className="w-full rounded-lg bg-accent py-4 font-bold text-canvas hover:bg-accent-dim disabled:opacity-50">
           {loading ? "Creating…" : "Create story"}
         </button>

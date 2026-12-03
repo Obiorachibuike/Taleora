@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import JSZip from "jszip";
 import PDFDocument from "pdfkit";
 import { Document, Packer, Paragraph, HeadingLevel, TextRun, AlignmentType, Footer, PageNumber, Header } from "docx";
+import { appError, isAppError } from "@/lib/errors";
 
 export interface ExportChapter {
   title: string;
@@ -42,12 +43,37 @@ export async function buildExport(input: ExportInput): Promise<ExportOutput> {
   const safeTitle = input.title.replace(/[^a-z0-9]+/gi, "-").replace(/^-+|-+$/g, "").toLowerCase().slice(0, 60) || "manuscript";
   const fileNameBase = safeTitle;
 
-  switch (input.format) {
-    case "txt": return buildTxt(input.title, input.author, chapters, fileNameBase);
-    case "epub": return buildEpub(input.title, input.author, chapters, fileNameBase);
-    case "pdf": return buildPdf(input.title, input.author, chapters, fileNameBase);
-    case "docx": return buildDocx(input.title, input.author, chapters, fileNameBase);
-    default: throw new Error(`Unsupported export format: ${input.format}`);
+  if (chapters.length === 0 || chapters.every((c) => !c.content)) {
+    throw appError("EXPORT_EMPTY_MANUSCRIPT", {
+      message: "There is nothing to export because this project has no chapters with content.",
+      action: "Write or generate at least one chapter with content, then export again.",
+      meta: { format: input.format, chapterCount: chapters.length },
+    });
+  }
+
+  try {
+    switch (input.format) {
+      case "txt": return await buildTxt(input.title, input.author, chapters, fileNameBase);
+      case "epub": return await buildEpub(input.title, input.author, chapters, fileNameBase);
+      case "pdf": return await buildPdf(input.title, input.author, chapters, fileNameBase);
+      case "docx": return await buildDocx(input.title, input.author, chapters, fileNameBase);
+      default:
+        throw appError("EXPORT_FORMAT_UNSUPPORTED", {
+          message: `The export format "${String(input.format)}" is not supported, so no file was generated.`,
+          action: "Choose one of the supported formats: PDF, DOCX, EPUB or TXT.",
+          meta: { format: String(input.format) },
+        });
+    }
+  } catch (err) {
+    if (isAppError(err)) throw err;
+    // A library-level failure (PDF/DOCX/EPUB writer) is an export-generation failure, not
+    // an internal error the user can do nothing about.
+    throw appError("EXPORT_GENERATION_FAILED", {
+      message: `The ${String(input.format).toUpperCase()} export file could not be generated.`,
+      action: "Try the export again. If the problem persists, try a different format or share the reference ID with support.",
+      meta: { format: input.format, internalMessage: err instanceof Error ? err.message : String(err) },
+      cause: err,
+    });
   }
 }
 
