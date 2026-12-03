@@ -2,6 +2,8 @@ const nextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
   experimental: {
+    // Runs src/instrumentation.ts once on server start (startup environment report).
+    instrumentationHook: true,
     // Keep native/wasm-adjacent packages out of the webpack bundle — they handle
     // their own path/URL logic (e.g. PGlite wasm loading) which breaks when bundled.
     serverComponentsExternalPackages: ["@electric-sql/pglite", "pg", "jszip", "pdfkit", "docx"],

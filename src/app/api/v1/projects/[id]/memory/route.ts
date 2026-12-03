@@ -1,4 +1,4 @@
-import { withAuth, apiOk, HttpError, requireOwnership } from "@/lib/api/handler";
+import { withAuth, apiOk, requireOwnership, appError } from "@/lib/api/handler";
 import { getDb } from "@/lib/db";
 import { projects, storyFacts, storyEvents, storyTimelines, storySummaries, storyMemories } from "@/lib/db/schema";
 import { and, eq, isNull, desc } from "drizzle-orm";
@@ -11,7 +11,7 @@ export const GET = withAuth(async (req, ctx) => {
   const db = await getDb();
   const projectRows = await db.select().from(projects).where(and(eq(projects.id, ctx.params.id), isNull(projects.deletedAt))).limit(1);
   const project = projectRows[0];
-  if (!project) throw new HttpError(404, "not_found", "Project not found");
+  if (!project) throw appError("PROJECT_NOT_FOUND");
   requireOwnership(ctx.user!, project.userId);
   const facts = await db.select().from(storyFacts).where(and(eq(storyFacts.projectId, project.id), isNull(storyFacts.deletedAt))).orderBy(desc(storyFacts.createdAt)).limit(50);
   const events = await db.select().from(storyEvents).where(eq(storyEvents.projectId, project.id)).orderBy(storyEvents.sequence).limit(50);

@@ -1,4 +1,4 @@
-import { withAuth, apiOk, parseBody, requireOwnership, HttpError } from "@/lib/api/handler";
+import { withAuth, apiOk, parseBody, requireOwnership, appError } from "@/lib/api/handler";
 import { characterCreateSchema } from "@/lib/validation/schemas";
 import { getDb } from "@/lib/db";
 import { projects, characters } from "@/lib/db/schema";
@@ -11,7 +11,7 @@ export const GET = withAuth(async (req, ctx) => {
   const db = await getDb();
   const projectRows = await db.select().from(projects).where(and(eq(projects.id, ctx.params.id), isNull(projects.deletedAt))).limit(1);
   const project = projectRows[0];
-  if (!project) throw new HttpError(404, "not_found", "Project not found");
+  if (!project) throw appError("PROJECT_NOT_FOUND");
   requireOwnership(ctx.user!, project.userId);
   const rows = await db.select().from(characters).where(and(eq(characters.projectId, project.id), isNull(characters.deletedAt))).orderBy(characters.createdAt);
   return apiOk({ characters: rows }, ctx.requestId);
@@ -22,7 +22,7 @@ export const POST = withAuth(async (req, ctx) => {
   const db = await getDb();
   const projectRows = await db.select().from(projects).where(and(eq(projects.id, ctx.params.id), isNull(projects.deletedAt))).limit(1);
   const project = projectRows[0];
-  if (!project) throw new HttpError(404, "not_found", "Project not found");
+  if (!project) throw appError("PROJECT_NOT_FOUND");
   requireOwnership(ctx.user!, project.userId);
   const [c] = await db.insert(characters).values({
     id: crypto.randomUUID(),

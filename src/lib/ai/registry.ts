@@ -1,4 +1,5 @@
 import type { AITask } from "@/shared/types";
+import { appError } from "@/lib/errors";
 
 export interface ModelCapabilityDefaults {
   /** Tasks this model can support (from known providers) */
@@ -95,12 +96,20 @@ export function knownDefaultsFor(modelId: string): ModelCapabilityDefaults | nul
   return null;
 }
 
-/** Validate a task assignment against model capabilities. Throws if unsupported. */
+/** Validate a task assignment against model capabilities. Throws a precise AppError if unsupported. */
 export function validateTaskAssignment(tasks: AITask[], modelSupported: AITask[], task: AITask): void {
   if (!tasks.includes(task)) {
-    throw new Error(`Model is not assigned to task ${task}`);
+    throw appError("AI_NOT_CONFIGURED", {
+      message: `AI generation is unavailable because no AI model is assigned to the ${task} task.`,
+      action: `An administrator must assign a model to the ${task} task in Admin → AI Assignments.`,
+      meta: { aiTask: task, assignedTasks: tasks },
+    });
   }
   if (!modelSupported.includes(task)) {
-    throw new Error(`Model does not support task ${task}`);
+    throw appError("AI_TASK_UNSUPPORTED", {
+      message: `The configured AI model does not support the ${task} task${modelSupported.length ? ` (it supports: ${modelSupported.join(", ")})` : ""}.`,
+      action: `An administrator must assign a model that supports ${task} in Admin → AI Assignments.`,
+      meta: { aiTask: task, supportedTasks: modelSupported },
+    });
   }
 }

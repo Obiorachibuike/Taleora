@@ -1,4 +1,4 @@
-import { withAuth, apiOk, HttpError, requireOwnership } from "@/lib/api/handler";
+import { withAuth, apiOk, requireOwnership, appError } from "@/lib/api/handler";
 import { getDb } from "@/lib/db";
 import { humanizationJobs, humanizationVersions, humanizationChunks, humanizationChanges } from "@/lib/db/schema";
 import { and, eq, desc } from "drizzle-orm";
@@ -10,7 +10,7 @@ export const GET = withAuth(async (req, ctx) => {
   const db = await getDb();
   const rows = await db.select().from(humanizationJobs).where(eq(humanizationJobs.id, ctx.params.id)).limit(1);
   const job = rows[0];
-  if (!job) throw new HttpError(404, "not_found", "Humanization job not found");
+  if (!job) throw appError("HUMANIZATION_JOB_NOT_FOUND");
   requireOwnership(ctx.user!, job.userId);
   const versions = await db.select().from(humanizationVersions).where(eq(humanizationVersions.jobId, job.id)).orderBy(humanizationVersions.version);
   const chunks = await db.select().from(humanizationChunks).where(eq(humanizationChunks.jobId, job.id)).orderBy(humanizationChunks.index);
@@ -22,7 +22,7 @@ export const DELETE = withAuth(async (req, ctx) => {
   const db = await getDb();
   const rows = await db.select().from(humanizationJobs).where(eq(humanizationJobs.id, ctx.params.id)).limit(1);
   const job = rows[0];
-  if (!job) throw new HttpError(404, "not_found", "Humanization job not found");
+  if (!job) throw appError("HUMANIZATION_JOB_NOT_FOUND");
   requireOwnership(ctx.user!, job.userId);
   await db.delete(humanizationJobs).where(eq(humanizationJobs.id, job.id));
   return apiOk({ deleted: true }, ctx.requestId);

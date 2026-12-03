@@ -14,7 +14,7 @@ export const POST = withAuth(async (req, ctx) => {
     meta: { ipAddress: clientIp(req), userAgent: req.headers.get("user-agent") },
   });
   return jsonWithSession({ user: sanitize(user) }, ctx.requestId, sessionToken);
-}, { allowAnonymous: true });
+}, { allowAnonymous: true, operation: "sign-in" });
 
 function sanitize(u: any) {
   return { id: u.id, email: u.email, name: u.name, role: u.role, emailVerifiedAt: u.emailVerifiedAt };

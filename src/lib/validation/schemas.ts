@@ -27,7 +27,7 @@ export const projectCreateSchema = z.object({
   genre: z.string().max(80).optional(),
   subgenres: z.array(z.string().max(60)).max(8).optional(),
   premise: z.string().max(8000).optional(),
-  description2: z.string().max(4000).optional(),
+  // Stored in the `audience` column.
   targetAudience: z.string().max(120).optional(),
   tone: z.string().max(80).optional(),
   pov: z.enum(["first", "second", "third-limited", "third-omniscient"]).optional(),

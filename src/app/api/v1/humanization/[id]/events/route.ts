@@ -1,4 +1,4 @@
-import { withAuth, HttpError, requireOwnership } from "@/lib/api/handler";
+import { withAuth, requireOwnership, appError } from "@/lib/api/handler";
 import { getDb } from "@/lib/db";
 import { humanizationJobs } from "@/lib/db/schema";
 import { eq } from "drizzle-orm";
@@ -12,7 +12,7 @@ export const GET = withAuth(async (req, ctx) => {
   const db = await getDb();
   const rows = await db.select().from(humanizationJobs).where(eq(humanizationJobs.id, jobId)).limit(1);
   const job = rows[0];
-  if (!job) throw new HttpError(404, "not_found", "Humanization job not found");
+  if (!job) throw appError("HUMANIZATION_JOB_NOT_FOUND");
   requireOwnership(ctx.user!, job.userId);
 
   const lastEventId = Number(new URL(req.url).searchParams.get("lastEventId") ?? 0);

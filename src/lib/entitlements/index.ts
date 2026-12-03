@@ -1,6 +1,16 @@
-import { eq, and, inArray, isNull } from "drizzle-orm";
+/**
+ * Entitlements — plan limits and credit accounting.
+ *
+ * This is the only source of entitlement decisions; the client never receives the raw
+ * limits. Every rejection explains the exact limit that was reached and what the user
+ * can do about it, and carries the catalog code that fixes the HTTP status
+ * (402 for credits, 403 for plan limits).
+ */
+import { eq, and, inArray, sql } from "drizzle-orm";
 import { getDb } from "@/lib/db";
-import { plans, subscriptions, creditAccounts, creditTransactions, projects, type User } from "@/lib/db/schema";
+import { plans, subscriptions, creditAccounts, creditTransactions, type User } from "@/lib/db/schema";
+import { AppError, appError } from "@/lib/errors";
+import { log } from "@/lib/logging";
 
 export interface UserEntitlements {
   unlimitedProjects: boolean;
@@ -24,17 +34,23 @@ export interface UserEntitlements {
 
 const ADMIN_ROLES = new Set(["ADMIN", "SUPER_ADMIN"]);
 
+/** @deprecated Use AppError with an entitlement code. Kept for existing imports. */
+export class EntitlementError extends AppError {
+  constructor(message: string, code: string, status = 402) {
+    super({ code, message, status });
+    this.name = "EntitlementError";
+  }
+}
+
 /**
  * Compute entitlements server-side from the trusted role + subscription.
  * Admin (ADMIN / SUPER_ADMIN) always bypass ordinary quotas.
- * This is the ONLY source of entitlement decisions — the client never sees them.
  */
 export async function getUserEntitlements(user: User): Promise<UserEntitlements> {
   const db = await getDb();
   const isAdmin = ADMIN_ROLES.has(user.role);
 
   if (isAdmin) {
-    // Admins bypass quotas entirely, but track usage (logged elsewhere).
     return {
       unlimitedProjects: true,
       unlimitedChapters: true,
@@ -59,14 +75,19 @@ export async function getUserEntitlements(user: User): Promise<UserEntitlements>
   const rows = await db.select().from(subscriptions).where(and(eq(subscriptions.userId, user.id), inArray(subscriptions.status, ["trialing", "active", "past_due"]))).limit(1);
   const sub = rows[0];
   if (!sub) {
+    // No active subscription: the account runs on the implicit free tier.
     return freeFallback();
   }
   const planRows = await db.select().from(plans).where(eq(plans.id, sub.planId)).limit(1);
   const plan = planRows[0];
+  if (!plan) {
+    // A subscription pointing at a missing plan is a data-integrity problem. Do not
+    // silently grant or deny: fall back to the free tier and record the anomaly.
+    log.warn("subscription references a plan that does not exist", { userId: user.id, planId: sub.planId });
+    return freeFallback();
+  }
   const creditRows = await db.select().from(creditAccounts).where(eq(creditAccounts.userId, user.id)).limit(1);
   const credits = creditRows[0]?.balance ?? 0;
-
-  if (!plan) return freeFallback();
 
   const features = Array.isArray(plan.features) ? plan.features : [];
   return {
@@ -109,18 +130,16 @@ function freeFallback(): UserEntitlements {
   };
 }
 
-export class EntitlementError extends Error {
-  constructor(message: string, public code: string, public status = 402) {
-    super(message);
-    this.name = "EntitlementError";
-  }
-}
-
 export async function assertCanCreateProject(user: User, existingProjectCount: number) {
   const ent = await getUserEntitlements(user);
   if (ent.unlimitedProjects) return ent;
   if (existingProjectCount >= ent.maxProjects) {
-    throw new EntitlementError(`Your plan allows ${ent.maxProjects} project(s). Upgrade to create more.`, "project_limit");
+    throw appError("PLAN_LIMIT_REACHED", {
+      message: `You already have ${existingProjectCount} project${existingProjectCount === 1 ? "" : "s"}, which is the limit included in your ${ent.planCode} plan (${ent.maxProjects}). This project was not created.`,
+      action: "Upgrade your plan to create more projects, or delete an existing project.",
+      details: { limit: ent.maxProjects, current: existingProjectCount, planCode: ent.planCode, resource: "projects" },
+      meta: { userId: user.id, entitlement: "maxProjects" },
+    });
   }
   return ent;
 }
@@ -129,7 +148,12 @@ export async function assertCanCreateChapter(user: User, existingChapterCount: n
   const ent = await getUserEntitlements(user);
   if (ent.unlimitedChapters) return ent;
   if (existingChapterCount >= ent.maxChapters) {
-    throw new EntitlementError(`Your plan allows ${ent.maxChapters} chapters. Upgrade to create more.`, "chapter_limit");
+    throw appError("PLAN_LIMIT_REACHED", {
+      message: `This project already has ${existingChapterCount} chapter${existingChapterCount === 1 ? "" : "s"}, which is the limit included in your ${ent.planCode} plan (${ent.maxChapters}). This chapter was not created.`,
+      action: "Upgrade your plan to add more chapters, or delete an existing chapter.",
+      details: { limit: ent.maxChapters, current: existingChapterCount, planCode: ent.planCode, resource: "chapters" },
+      meta: { userId: user.id, entitlement: "maxChapters" },
+    });
   }
   return ent;
 }
@@ -138,25 +162,49 @@ export async function assertCreditsFor(user: User, cost: number, reference: stri
   const ent = await getUserEntitlements(user);
   if (ent.unlimitedGenerations) return ent;
   if (ent.credits < cost) {
-    throw new EntitlementError(`Insufficient credits (need ${cost}, have ${ent.credits}).`, "insufficient_credits");
+    throw appError("INSUFFICIENT_CREDITS", {
+      message: `This action needs ${cost} generation credit${cost === 1 ? "" : "s"}, but your account has ${ent.credits}. Nothing was generated.`,
+      action: "Upgrade your plan or wait for your credits to renew, then try again.",
+      details: { required: cost, available: ent.credits, planCode: ent.planCode, reference },
+      meta: { userId: user.id, entitlement: "credits", reference },
+    });
   }
   return ent;
 }
 
-/** Deduct credits; returns true if deducted, false if admin/unlimited. */
+/**
+ * Deduct credits atomically. Returns true if deducted, false for admin/unlimited.
+ *
+ * The balance is decremented with a conditional UPDATE (`balance >= amount`), so two
+ * concurrent generations can never drive the balance below zero or double-spend.
+ */
 export async function deductCredits(user: User, amount: number, reason: string, reference?: string): Promise<boolean> {
   const ent = await getUserEntitlements(user);
   if (ent.unlimitedGenerations) return false; // admin: never deduct
+  if (amount <= 0) return false;
   const db = await getDb();
-  const rows = await db.select().from(creditAccounts).where(eq(creditAccounts.userId, user.id)).limit(1);
-  const account = rows[0];
-  const current = account?.balance ?? 0;
-  if (current < amount) throw new EntitlementError("Insufficient credits", "insufficient_credits");
-  const newBalance = current - amount;
-  await db.update(creditAccounts).set({ balance: newBalance }).where(eq(creditAccounts.userId, user.id)).catch(async () => {
-    // create account if missing (race: should exist)
-    await db.insert(creditAccounts).values({ id: crypto.randomUUID(), userId: user.id, balance: newBalance });
-  });
+
+  const updated = await db
+    .update(creditAccounts)
+    .set({ balance: sql`${creditAccounts.balance} - ${amount}`, updatedAt: new Date() })
+    .where(and(eq(creditAccounts.userId, user.id), sql`${creditAccounts.balance} >= ${amount}`))
+    .returning({ balance: creditAccounts.balance });
+
+  if (updated.length === 0) {
+    const rows = await db.select({ balance: creditAccounts.balance }).from(creditAccounts).where(eq(creditAccounts.userId, user.id)).limit(1);
+    const current = rows[0]?.balance ?? 0;
+    throw appError("INSUFFICIENT_CREDITS", {
+      message: rows[0]
+        ? `This action needs ${amount} generation credit${amount === 1 ? "" : "s"}, but your account has ${current}. Nothing was generated.`
+        : "This account has no credit balance record, so no credits could be deducted and nothing was generated.",
+      action: rows[0]
+        ? "Upgrade your plan or wait for your credits to renew, then try again."
+        : "Ask an administrator to restore the credit account for this user.",
+      details: { required: amount, available: current, reference: reference ?? null },
+      meta: { userId: user.id, entitlement: "credits", reference: reference ?? null, creditAccountMissing: !rows[0] },
+    });
+  }
+
   await db.insert(creditTransactions).values({
     id: crypto.randomUUID(),
     userId: user.id,
@@ -172,12 +220,13 @@ export async function deductCredits(user: User, amount: number, reason: string, 
 export async function grantCredits(user: User, amount: number, reason: string, reference?: string) {
   const db = await getDb();
   const rows = await db.select().from(creditAccounts).where(eq(creditAccounts.userId, user.id)).limit(1);
-  const current = rows[0]?.balance ?? 0;
-  const newBalance = current + amount;
   if (rows[0]) {
-    await db.update(creditAccounts).set({ balance: newBalance }).where(eq(creditAccounts.userId, user.id));
+    await db
+      .update(creditAccounts)
+      .set({ balance: sql`${creditAccounts.balance} + ${amount}`, updatedAt: new Date() })
+      .where(eq(creditAccounts.userId, user.id));
   } else {
-    await db.insert(creditAccounts).values({ id: crypto.randomUUID(), userId: user.id, balance: newBalance });
+    await db.insert(creditAccounts).values({ id: crypto.randomUUID(), userId: user.id, balance: amount });
   }
   await db.insert(creditTransactions).values({
     id: crypto.randomUUID(),
@@ -189,23 +238,25 @@ export async function grantCredits(user: User, amount: number, reason: string, r
   });
 }
 
-/** Check the humanization monthly limit for a non-admin user. */
+/** Check the humanization limit for the current billing cycle for a non-admin user. */
 export async function assertCanHumanize(user: User) {
   const ent = await getUserEntitlements(user);
   if (ent.unlimitedHumanization) return ent;
-  // count this cycle's jobs (created within current cycle via subscription period)
   const db = await getDb();
   let cycleStart = new Date();
   const rows = await db.select().from(subscriptions).where(and(eq(subscriptions.userId, user.id), inArray(subscriptions.status, ["trialing", "active", "past_due"]))).limit(1);
   if (rows[0]) cycleStart = rows[0].currentPeriodStart;
-  const cntRows = await db.execute(
-    // raw count via drizzle not-supported style; use query builder below
-    // (kept simple: approximated as existing jobs since cycle start)
-    (await import("drizzle-orm")).sql`select count(*)::int as c from humanization_jobs where user_id = ${user.id} and created_at >= ${cycleStart}`
-  ) as any;
+  const cntRows = (await db.execute(
+    sql`select count(*)::int as c from humanization_jobs where user_id = ${user.id} and created_at >= ${cycleStart}`
+  )) as any;
   const used = cntRows?.rows?.[0]?.c ?? cntRows?.[0]?.c ?? 0;
   if (used >= ent.humanizationLimit) {
-    throw new EntitlementError(`Your plan allows ${ent.humanizationLimit} humanization job(s) this cycle.`, "humanization_limit");
+    throw appError("HUMANIZATION_LIMIT_REACHED", {
+      message: `You have already used ${used} of the ${ent.humanizationLimit} humanization job${ent.humanizationLimit === 1 ? "" : "s"} included in your ${ent.planCode} plan for this billing cycle. This request was not started.`,
+      action: "Upgrade your plan for a higher humanization limit, or wait for the next billing cycle.",
+      details: { limit: ent.humanizationLimit, used, planCode: ent.planCode, cycleStart: cycleStart.toISOString() },
+      meta: { userId: user.id, entitlement: "humanizationLimit" },
+    });
   }
   return ent;
 }

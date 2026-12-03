@@ -1,4 +1,4 @@
-import { withAuth, apiOk, parseBody, requireOwnership, HttpError } from "@/lib/api/handler";
+import { withAuth, apiOk, parseBody, requireOwnership, appError } from "@/lib/api/handler";
 import { humanizeSchema } from "@/lib/validation/schemas";
 import { getDb } from "@/lib/db";
 import { humanizationJobs, projects } from "@/lib/db/schema";
@@ -24,7 +24,7 @@ export const POST = withAuth(async (req, ctx) => {
     const db = await getDb();
     const projectRows = await db.select().from(projects).where(eq(projects.id, body.projectId)).limit(1);
     const project = projectRows[0];
-    if (!project || project.deletedAt) throw new HttpError(404, "not_found", "Project not found");
+    if (!project || project.deletedAt) throw appError("PROJECT_NOT_FOUND");
     requireOwnership(ctx.user!, project.userId);
   }
 

@@ -3,13 +3,15 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { api } from "@/lib/api/client";
+import { ErrorAlert, Alert } from "@/components/ui";
 
 export default function RegisterPage() {
   const router = useRouter();
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
   async function onSubmit(e: React.FormEvent) {
@@ -17,10 +19,20 @@ export default function RegisterPage() {
     setError(null);
     setLoading(true);
     try {
-      await api("/api/v1/auth/register", { method: "POST", body: JSON.stringify({ name, email, password }) });
+      const res = await api<{ emailVerificationSent?: boolean; emailDeliveryError?: string | null; planWarning?: string }>("/api/v1/auth/register", { method: "POST", body: JSON.stringify({ name, email, password }) });
+      // The account exists and the session is set even when the verification email could
+      // not be sent — say so instead of silently continuing.
+      if (res.data?.planWarning) {
+        setNotice(res.data.planWarning);
+        return;
+      }
+      if (res.data?.emailVerificationSent === false) {
+        setNotice(res.data.emailDeliveryError ?? "Your account was created, but the verification email could not be sent. You can request a new one from your profile.");
+        return;
+      }
       router.replace("/dashboard");
-    } catch (err: any) {
-      setError(err?.message ?? "Registration failed. Please try again.");
+    } catch (err) {
+      setError(err);
     } finally {
       setLoading(false);
     }
@@ -48,7 +60,8 @@ export default function RegisterPage() {
             <input type="password" required minLength={8} value={password} onChange={(e) => setPassword(e.target.value)} className="w-full rounded-lg bg-canvas border border-line px-4 py-3 text-ink focus:outline-none focus:border-accent" placeholder="At least 8 characters" />
             <p className="mt-1 text-xs text-muted">Min 8 characters, with a letter and a number.</p>
           </div>
-          {error && <p className="text-sm text-red-400">{error}</p>}
+          <ErrorAlert error={error} onDismiss={() => setError(null)} />
+          {notice && <Alert variant="warning" title="Your account was created">{notice}</Alert>}
           <button type="submit" disabled={loading} className="w-full rounded-lg bg-accent py-3 font-bold text-canvas hover:bg-accent-dim disabled:opacity-50">
             {loading ? "Creating…" : "Create account"}
           </button>

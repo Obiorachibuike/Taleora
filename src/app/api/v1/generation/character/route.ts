@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { withAuth, apiOk, parseBody, requireOwnership, HttpError } from "@/lib/api/handler";
+import { withAuth, apiOk, parseBody, requireOwnership, appError } from "@/lib/api/handler";
 import { getDb } from "@/lib/db";
 import { projects } from "@/lib/db/schema";
 import { and, eq, isNull } from "drizzle-orm";
@@ -15,7 +15,7 @@ export const POST = withAuth(async (req, ctx) => {
   const db = await getDb();
   const projectRows = await db.select().from(projects).where(and(eq(projects.id, body.projectId), isNull(projects.deletedAt))).limit(1);
   const project = projectRows[0];
-  if (!project) throw new HttpError(404, "not_found", "Project not found");
+  if (!project) throw appError("PROJECT_NOT_FOUND");
   requireOwnership(ctx.user!, project.userId);
   const { id: realJobId } = await enqueueJob({
     userId: ctx.user!.id,
