@@ -26,8 +26,12 @@ export const GET = withAuth(async (req, ctx) => {
   let queued: number | null = null;
   let configVersion: number | null = null;
 
-  const db = await getDb();
+  // A health endpoint must always answer: a failure to obtain the database at all
+  // (missing DATABASE_URL, unreachable host, exhausted pool) is reported as a failed
+  // check with its catalog code, never as a thrown error.
+  let db: Awaited<ReturnType<typeof getDb>> | null = null;
   try {
+    db = await getDb();
     await db.execute(sql`select 1`);
     checks.db = { ok: true };
   } catch (err) {
@@ -35,12 +39,16 @@ export const GET = withAuth(async (req, ctx) => {
     checks.db = { ok: false, code: toAppError(err, { operation: "health check: database" }).code };
   }
 
-  try {
-    const rows = await db.select({ c: count() }).from(generationJobs).where(eq(generationJobs.status, "QUEUED"));
-    queued = Number(rows[0]?.c ?? 0);
-    checks.queue = { ok: true };
-  } catch (err) {
-    checks.queue = { ok: false, code: toAppError(err, { operation: "health check: job queue", table: "generation_jobs" }).code };
+  if (db) {
+    try {
+      const rows = await db.select({ c: count() }).from(generationJobs).where(eq(generationJobs.status, "QUEUED"));
+      queued = Number(rows[0]?.c ?? 0);
+      checks.queue = { ok: true };
+    } catch (err) {
+      checks.queue = { ok: false, code: toAppError(err, { operation: "health check: job queue", table: "generation_jobs" }).code };
+    }
+  } else {
+    checks.queue = { ok: false, code: checks.db.code };
   }
 
   const ok = checks.db.ok && checks.queue.ok;
@@ -53,10 +61,12 @@ export const GET = withAuth(async (req, ctx) => {
     requestId: ctx.requestId,
   };
   if (isAdmin) {
-    try {
-      const row = await db.select().from(adminSettings).where(eq(adminSettings.key, "ai_config_version")).limit(1);
-      configVersion = (row[0]?.value as any)?.version ?? null;
-    } catch { /* optional */ }
+    if (db) {
+      try {
+        const row = await db.select().from(adminSettings).where(eq(adminSettings.key, "ai_config_version")).limit(1);
+        configVersion = (row[0]?.value as any)?.version ?? null;
+      } catch { /* optional */ }
+    }
     body.dbKind = dbKind();
     body.configVersion = configVersion;
     body.queued = queued;
